@@ -104,18 +104,20 @@ def create_lecture(**fields: Any) -> str:
     return lecture_id
 
 
-def update(lecture_id: str, **fields: Any) -> None:
+def update(lecture_id: str, **fields: Any) -> bool:
+    """Returns False when the lecture no longer exists (it was deleted)."""
     if not fields:
-        return
+        return True
     fields["updated_at"] = time.time()
     assignments = ", ".join(f"{k} = :{k}" for k in fields)
     params = dict(fields, id=lecture_id)
     with _lock, _connect() as conn:
-        conn.execute(f"UPDATE lectures SET {assignments} WHERE id = :id", params)
+        cur = conn.execute(f"UPDATE lectures SET {assignments} WHERE id = :id", params)
+        return cur.rowcount > 0
 
 
-def set_progress(lecture_id: str, stage: str, progress: float) -> None:
-    update(lecture_id, stage=stage, progress=max(0.0, min(1.0, progress)))
+def set_progress(lecture_id: str, stage: str, progress: float) -> bool:
+    return update(lecture_id, stage=stage, progress=max(0.0, min(1.0, progress)))
 
 
 def get(lecture_id: str) -> dict[str, Any] | None:

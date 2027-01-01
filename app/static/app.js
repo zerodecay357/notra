@@ -12,6 +12,8 @@ const state = {
   currentCourse: null,
   view: 'home',
   pendingBlob: null,
+  pendingDraft: null, // on-disk copy of pendingBlob, when it was recorded here
+  submitting: false,
   pendingName: null, // original filename when the blob came from an upload
   renderedStatus: null,
 };
@@ -31,7 +33,9 @@ async function api(path, options = {}) {
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch { /* not json */ }
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
   }
   return res.status === 204 ? null : res.json();
 }
@@ -78,7 +82,7 @@ function pickMimeType() {
 }
 
 async function buildStream(source) {
-  const captured = [];
+  const captured = rec.streams = []; // shared, so a failure below still releases the mic
   const micConstraints = {
     audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true },
   };
@@ -91,15 +95,22 @@ async function buildStream(source) {
     const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
     display.getVideoTracks().forEach((t) => t.stop()); // we only want the audio
     if (display.getAudioTracks().length === 0) {
-      captured.forEach((s) => s.getTracks().forEach((t) => t.stop()));
       throw new Error(
         'No system audio was shared. Re-pick the tab or window and tick "Share tab audio".'
       );
     }
     captured.push(display);
+    display.getAudioTracks()[0].onended = () => {
+      if (!rec.mediaRecorder) return;
+      if (source === 'system') {
+        toast('Audio sharing ended, so the recording was stopped.', 'err');
+        stopRecording();
+      } else {
+        toast('System audio sharing ended. Still recording your microphone.', 'err');
+      }
+    };
   }
 
-  rec.streams = captured;
   rec.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   const destination = rec.audioCtx.createMediaStreamDestination();
   rec.analyser = rec.audioCtx.createAnalyser();
@@ -189,11 +200,19 @@ async function startRecording() {
   if (rec.mediaRecorder || $('recordBtn').disabled) return;
   $('recordBtn').disabled = true;
   try {
-    if (!(await requireApiKey())) return;
+    if (!(await requireApiKey())) { $('recordBtn').disabled = false; return; }
   } catch { $('recordBtn').disabled = false; return; }
+
+  if (state.pendingBlob &&
+      !confirm('Your last recording has not been turned into notes yet. Discard it and start a new one?')) {
+    $('recordBtn').disabled = false;
+    return;
+  }
+  discardPending();
 
   const source = $('sourceSelect').value;
   $('recHint').textContent = '';
+  $('recHint').classList.remove('warn');
   try {
     const stream = await buildStream(source);
     const mimeType = pickMimeType();
@@ -201,7 +220,12 @@ async function startRecording() {
     rec.chunks = [];
     rec.pendingExt = mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'm4a' : 'webm';
 
-    rec.mediaRecorder.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
+    const draft = rec.draft = newDraft(rec.pendingExt);
+    rec.mediaRecorder.ondataavailable = (e) => {
+      if (!e.data.size) return;
+      rec.chunks.push(e.data);
+      saveDraftChunk(draft, e.data);
+    };
     rec.mediaRecorder.onstop = finishRecording;
     rec.mediaRecorder.start(2000); // flush every 2s so a crash costs little
 
@@ -218,6 +242,7 @@ async function startRecording() {
     setRecStatus('Recording', 'live');
     $('recHint').textContent = 'Keep this tab open. You can pause and resume freely.';
 
+    cancelAnimationFrame(rec.raf); // the idle loop is already running
     drawWave();
     rec.timerId = setInterval(tickTimer, 250);
   } catch (err) {
@@ -227,6 +252,7 @@ async function startRecording() {
     $('recHint').textContent = msg;
     $('recHint').classList.add('warn');
     toast(msg, 'err');
+    rec.mediaRecorder = null;
     cleanupStreams();
     $('recordBtn').disabled = false; // let them try again
   }
@@ -250,7 +276,7 @@ function togglePause() {
 }
 
 function stopRecording() {
-  if (!rec.mediaRecorder) return;
+  if (!rec.mediaRecorder || rec.mediaRecorder.state === 'inactive') return;
   if (!rec.paused) rec.accumulated += (Date.now() - rec.startedAt) / 1000;
   rec.paused = true;
   setRecStatus('Finishing…');
@@ -272,6 +298,85 @@ function cleanupStreams() {
   $('sourceSelect').disabled = false;
 }
 
+/* While recording, every chunk is also written to disk by the backend, so a
+   crash or closed window costs seconds rather than the lecture. */
+
+function newDraft(ext) {
+  return { id: null, ext, queue: [], sent: 0, busy: false, dropped: false };
+}
+
+async function saveDraftChunk(draft, chunk) {
+  if (chunk) draft.queue.push(chunk);
+  if (draft.busy || draft.dropped) return;
+  draft.busy = true;
+  try {
+    if (!draft.id) {
+      draft.id = (await api('/api/drafts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ext: draft.ext }),
+      })).id;
+    }
+    while (draft.queue.length && !draft.dropped) {
+      const part = draft.queue[0];
+      await api(`/api/drafts/${draft.id}?offset=${draft.sent}`, { method: 'PUT', body: part });
+      draft.sent += part.size;
+      draft.queue.shift();
+    }
+  } catch { /* still queued: the next chunk retries */ }
+  draft.busy = false;
+  if (draft.dropped) removeDraft(draft);
+}
+
+function removeDraft(draft) {
+  if (!draft) return;
+  draft.dropped = true;
+  if (draft.id && !draft.busy) fetch('/api/drafts/' + draft.id, { method: 'DELETE' }).catch(() => {});
+}
+
+function discardPending() {
+  state.pendingBlob = null;
+  state.pendingName = null;
+  removeDraft(state.pendingDraft);
+  state.pendingDraft = null;
+  clearPickedFile();
+  $('uploadStatus').textContent = '';
+  $('uploadStatus').className = 'upload-status';
+}
+
+async function offerRecovery() {
+  if (rec.mediaRecorder || state.pendingBlob) return;
+  let drafts;
+  try { drafts = await api('/api/drafts'); } catch { return; }
+  // One written to moments ago is being recorded in another window.
+  const found = drafts.find((d) => d.idle_sec > 15);
+  $('recoverCard').classList.toggle('hidden', !found);
+  if (!found) return;
+  const when = new Date(found.updated_at * 1000).toLocaleString(undefined,
+    { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+  $('recoverText').textContent =
+    `A recording that ended unexpectedly on ${when} (${(found.size / (1 << 20)).toFixed(1)} MB) was saved.`;
+  $('recoverUse').onclick = async () => {
+    try {
+      const res = await fetch('/api/drafts/' + found.id);
+      if (!res.ok) throw new Error(res.statusText);
+      const blob = await res.blob();
+      if (rec.mediaRecorder || state.pendingBlob) { toast('Finish the current recording first.', 'err'); return; }
+      state.pendingBlob = blob;
+      state.pendingName = 'recording.' + found.ext;
+      state.pendingDraft = { id: found.id, busy: false };
+      $('recoverCard').classList.add('hidden');
+      submitRecording();
+    } catch (err) { toast('Could not open the recording: ' + err.message, 'err'); }
+  };
+  $('recoverDiscard').onclick = async () => {
+    if (!confirm('Delete this saved recording? This cannot be undone.')) return;
+    try { await api('/api/drafts/' + found.id, { method: 'DELETE' }); }
+    catch (err) { toast(err.message, 'err'); }
+    offerRecovery();
+  };
+}
+
 function finishRecording() {
   const blob = new Blob(rec.chunks, { type: rec.mediaRecorder.mimeType || 'audio/webm' });
   const seconds = rec.accumulated;
@@ -282,10 +387,13 @@ function finishRecording() {
   if (blob.size < 2000 || seconds < 2) {
     $('recHint').textContent = 'That recording was too short to transcribe. Try again.';
     $('recHint').classList.add('warn');
+    removeDraft(rec.draft);
     return;
   }
 
+  $('recHint').textContent = '';
   state.pendingBlob = blob;
+  state.pendingDraft = rec.draft;
   state.pendingName = `recording.${rec.pendingExt || 'webm'}`;
   clearPickedFile();
   submitRecording();
@@ -304,6 +412,17 @@ function pickFile(file) {
     toast('That file is too small to contain a lecture.', 'err');
     return;
   }
+  if (rec.mediaRecorder) {
+    toast('Stop the recording before choosing a file.', 'err');
+    return;
+  }
+  if (state.pendingBlob && state.pendingDraft &&
+      !confirm('Your last recording has not been turned into notes yet. Discard it and use this file?')) {
+    $('fileInput').value = '';
+    return;
+  }
+  removeDraft(state.pendingDraft);
+  state.pendingDraft = null;
   state.pendingBlob = file;
   state.pendingName = file.name || 'upload.webm';
   const mb = (file.size / (1 << 20)).toFixed(1);
@@ -365,8 +484,16 @@ function showGenerateButton(message) {
 }
 
 async function submitRecording() {
-  if (!state.pendingBlob) return;
-  if (!(await requireApiKey())) return;
+  if (!state.pendingBlob || state.submitting) return;
+  state.submitting = true;
+  try { await submitPending(); } finally { state.submitting = false; }
+}
+
+async function submitPending() {
+  if (!(await requireApiKey())) {
+    showGenerateButton('Your recording is saved. Add an API key in Settings, then:');
+    return;
+  }
   const meta = readForm();
   const missing = [];
   if (!meta.course) missing.push('course');
@@ -387,21 +514,16 @@ async function submitRecording() {
 
   try {
     const { id } = await api('/api/lectures', { method: 'POST', body: form });
-    state.pendingBlob = null;
-    state.pendingName = null;
-    clearPickedFile();
-    box.textContent = '';
+    discardPending();
     ['fTopic', 'fInstructor', 'fExtra', 'fNewCourse'].forEach((f) => { $(f).value = ''; });
     $('fCourse').value = '';
     toggleNewCourseField();
     $('timer').textContent = '00:00';
     setRecStatus('Ready');
     await Promise.all([refreshLibrary(), loadCourses()]);
-    openLecture(id);
+    if (!rec.mediaRecorder) openLecture(id);
     toast('Recording uploaded. Transcription started.', 'ok');
   } catch (err) {
-    box.className = 'upload-status err';
-    box.textContent = 'Upload failed: ' + err.message;
     showGenerateButton('Upload failed: ' + err.message);
   }
 }
@@ -434,6 +556,13 @@ async function refreshLibrary() {
   try {
     state.lectures = await api('/api/lectures');
   } catch { return; }
+
+  // Rebuilding on every poll would swallow a click in progress and drop
+  // keyboard focus, so only redraw when something visible changed.
+  const shown = JSON.stringify([state.currentId, state.lectures.map(
+    (l) => [l.id, l.status, l.topic, l.course, l.lecture_date])]);
+  if (shown === refreshLibrary.shown) return;
+  refreshLibrary.shown = shown;
 
   $('libCount').textContent = state.lectures.length;
   const list = $('lectureList');
@@ -553,7 +682,7 @@ function renderCourseDetail() {
 const STEPS = [
   ['converting',   'Preparing audio'],
   ['transcribing', 'Transcribing'],
-  ['writing',      'Claude writing notes'],
+  ['writing',      'Writing notes'],
   ['compiling',    'Rendering PDF'],
 ];
 
@@ -581,6 +710,7 @@ function openRecorder() {
   if (location.hash !== '#/record') location.hash = '#/record';
   refreshLibrary();
   loadCourses();
+  offerRecovery();
 }
 
 async function openLecture(id) {
@@ -589,6 +719,10 @@ async function openLecture(id) {
   if (location.hash !== '#/l/' + id) location.hash = '#/l/' + id;
   await renderLecture();
   refreshLibrary();
+}
+
+function safeDecode(text) {
+  try { return decodeURIComponent(text); } catch { return text; }
 }
 
 function routeFromHash() {
@@ -602,8 +736,8 @@ function routeFromHash() {
     if (state.view !== 'courses') openCourses();
   } else if (courseMatch) {
     const name = courseMatch[1] === '_uncategorized'
-      ? UNCATEGORIZED : decodeURIComponent(courseMatch[1]);
-    if (name !== state.currentCourse) openCourseDetail(name);
+      ? UNCATEGORIZED : safeDecode(courseMatch[1]);
+    if (state.view !== 'course-detail' || name !== state.currentCourse) openCourseDetail(name);
   } else if (location.hash === '#how') {
     if (state.view !== 'home') showView('home');
   } else if (state.view !== 'home') {
@@ -632,7 +766,7 @@ const STAGE_LABEL = {
   queued: 'Queued…',
   converting: 'Decoding the recording…',
   transcribing: 'Transcribing speech locally. This is the slow part on CPU.',
-  writing: 'Claude is writing your notes…',
+  writing: 'Writing your notes…',
   compiling: 'Compiling the LaTeX into a PDF…',
   done: 'Done.',
 };
@@ -643,7 +777,11 @@ async function renderLecture() {
 
   let lec;
   try { lec = await api('/api/lectures/' + id); }
-  catch { openRecorder(); return; }
+  catch (err) {
+    if (err.status === 404 && id === state.currentId) { openRecorder(); toast('That lecture no longer exists.', 'err'); }
+    return; // a passing network hiccup: the next poll tries again
+  }
+  if (id !== state.currentId) return; // the user moved on while this loaded
 
   $('lecTopic').textContent = lec.topic || 'Untitled lecture';
   $('lecMeta').textContent = [
@@ -661,7 +799,7 @@ async function renderLecture() {
   const busy = lec.status === 'processing' || lec.status === 'queued';
   $('progressCard').classList.toggle('hidden', !busy);
   $('errorCard').classList.toggle('hidden', lec.status !== 'error');
-  $('resultCard').classList.toggle('hidden', !(lec.status === 'ready' && lec.has_pdf));
+  $('resultCard').classList.toggle('hidden', busy || !lec.has_pdf);
   $('regenBtn').disabled = busy;
 
   if (busy) {
@@ -674,7 +812,7 @@ async function renderLecture() {
     $('errorText').textContent = lec.error || 'Unknown error.';
   }
 
-  if (lec.status === 'ready' && lec.has_pdf) {
+  if (!busy && lec.has_pdf) {
     const src = `/api/lectures/${id}/pdf?v=${Math.floor(lec.updated_at)}#view=FitH`;
     if ($('pdfFrame').dataset.src !== src) {
       $('pdfFrame').dataset.src = src;
@@ -685,13 +823,18 @@ async function renderLecture() {
     renderImpact(lec);
   }
 
-  if (lec.transcript) {
+  const audio = '/api/lectures/' + id + '/audio';
+  if ($('audioPlayer').getAttribute('src') !== audio) $('audioPlayer').src = audio;
+
+  let text = lec.transcript || '';
+  if (text) {
     try {
       const res = await fetch('/api/lectures/' + id + '/transcript');
-      $('transcriptText').textContent = await res.text();
-    } catch { $('transcriptText').textContent = lec.transcript; }
-    $('audioPlayer').src = '/api/lectures/' + id + '/audio';
+      if (res.ok) text = await res.text();
+    } catch { /* fall back to the plain text */ }
+    if (id !== state.currentId) return;
   }
+  $('transcriptText').textContent = text;
 }
 
 // Same rough constants as app/costs.py — kept in sync by hand since this is
@@ -815,7 +958,7 @@ async function refreshHealth() {
     el.textContent = (ok ? '' : '⚠ ') + label;
     strip.append(el);
   }
-  if (!h.api_key) $('healthStrip').title = 'Add your Anthropic API key in Settings.';
+  strip.title = h.api_key ? '' : 'Add your API key in Settings.';
 }
 
 /* ═════════════════════════════ wiring ═════════════════════════════ */
@@ -843,13 +986,7 @@ $('dropZone').ondrop = (e) => {
   $('dropZone').classList.remove('dragover');
   pickFile(e.dataTransfer.files[0]);
 };
-$('fileChipRemove').onclick = () => {
-  state.pendingBlob = null;
-  state.pendingName = null;
-  clearPickedFile();
-  $('uploadStatus').textContent = '';
-  $('uploadStatus').className = 'upload-status';
-};
+$('fileChipRemove').onclick = discardPending;
 $('sProvider').onchange = toggleProviderFields;
 $('settingsCancel').onclick = () => $('settingsModal').classList.add('hidden');
 $('openDataDirBtn').onclick = async () => {
@@ -889,6 +1026,10 @@ $('deleteBtn').onclick = async () => {
   } catch (err) { toast(err.message, 'err'); }
 };
 
+// Read by the desktop window (app/desktop.py) before it closes.
+window.notraUnsaved = () =>
+  rec.mediaRecorder ? 'recording' : state.pendingBlob ? 'pending' : '';
+
 window.addEventListener('beforeunload', (e) => {
   if (rec.mediaRecorder || state.pendingBlob) {
     e.preventDefault();
@@ -925,7 +1066,11 @@ window.addEventListener('hashchange', routeFromHash);
   els.forEach((el) => io.observe(el));
 })();
 
-$('fDate').value = new Date().toISOString().slice(0, 10);
+{
+  // Local date: toISOString() is UTC, which is still yesterday here after midnight.
+  const now = new Date();
+  $('fDate').value = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
 drawWave();
 refreshLibrary().then(routeFromHash);
 loadCourses();

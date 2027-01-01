@@ -8,6 +8,7 @@ listing IS the database — deleting a folder removes the course.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -22,12 +23,42 @@ def slugify(name: str) -> str:
     return slug[:60] or "course"
 
 
+def _name_of(path: Path) -> str:
+    try:
+        return str(json.loads((path / "course.json").read_text(encoding="utf-8"))["name"])
+    except Exception:
+        return path.name  # a hand-made folder without valid json
+
+
+def _find(name: str) -> Path | None:
+    """The existing folder for this course name, ignoring upper/lower case."""
+    for path in sorted(config.COURSES_DIR.iterdir()):
+        if path.is_dir() and _name_of(path).casefold() == name.casefold():
+            return path
+    return None
+
+
+def canonical(name: str) -> str:
+    """The spelling already in use, so "maths" joins "Maths"."""
+    name = (name or "").strip()
+    path = _find(name) if name else None
+    return _name_of(path) if path else name
+
+
 def ensure(name: str) -> Path | None:
     """Create the course folder (and course.json) if missing; return its path."""
     name = (name or "").strip()
     if not name:
         return None
-    path = config.COURSES_DIR / slugify(name)
+    path = _find(name)
+    if path is None:
+        slug = slugify(name)
+        path = config.COURSES_DIR / slug
+        if (path / "course.json").exists():
+            # "C" and "C++" (or any two non-Latin names) share a slug but are
+            # different courses: give the newcomer its own folder.
+            digest = hashlib.sha1(name.casefold().encode("utf-8")).hexdigest()[:8]
+            path = config.COURSES_DIR / f"{slug}-{digest}"
     (path / "lectures").mkdir(parents=True, exist_ok=True)
     meta_path = path / "course.json"
     if not meta_path.exists():
@@ -62,6 +93,18 @@ def _safe(text: str) -> str:
     return safe.replace(" ", "_")[:80]
 
 
+def unfile_lecture(lecture_id: str) -> None:
+    """Remove every filed copy of this lecture."""
+    for sidecar in config.COURSES_DIR.glob(f"*/lectures/*_{lecture_id[:6]}.json"):
+        try:
+            if json.loads(sidecar.read_text(encoding="utf-8")).get("id") != lecture_id:
+                continue
+        except Exception:
+            continue
+        sidecar.with_suffix(".pdf").unlink(missing_ok=True)
+        sidecar.unlink(missing_ok=True)
+
+
 def file_lecture(lecture: dict) -> None:
     """Copy the finished PDF + a details sidecar into the course folder."""
     course = (lecture.get("course") or "").strip()
@@ -70,7 +113,7 @@ def file_lecture(lecture: dict) -> None:
         return
     folder = ensure(course) / "lectures"
 
-    parts = [lecture.get("lecture_date") or "", _safe(lecture.get("topic") or "notes")]
+    parts = [_safe(lecture.get("lecture_date") or ""), _safe(lecture.get("topic") or "notes")]
     stem = "_".join(p for p in parts if p) + f"_{lecture['id'][:6]}"
     shutil.copy2(src, folder / f"{stem}.pdf")
 

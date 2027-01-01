@@ -176,7 +176,7 @@ Your recordings, transcripts, and PDFs live outside the repo, in
 ~/.local/share/notra/
   notra.db  .env
   lectures/<id>/
-    recording.webm  audio.wav  transcript.txt  notes.tex  notes.pdf
+    recording.webm  transcript.txt  notes.tex  notes.pdf
   courses/<course>/
     course.json  lectures/<date>_<topic>_<id>.pdf (+ .json details)
 ```
@@ -188,7 +188,7 @@ audio, re-share and tick "Share tab audio".
 
 **LaTeX failed to compile** — Notra automatically sends the error back to Claude
 once for a repair pass. If it still fails, the errors are shown in the app and
-the broken source is kept at `data/lectures/<id>/notes.tex` so you can fix it by
+the broken source is kept at `data/lectures/<id>/draft.tex` so you can fix it by
 hand. With tectonic, missing packages are fetched automatically (it needs
 internet on first compile); with pdflatex, missing `.sty` files are usually
 fixed by `sudo apt install texlive-latex-extra`.

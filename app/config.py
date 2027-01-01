@@ -42,12 +42,14 @@ def _user_data_dir() -> Path:
 DATA_DIR = _user_data_dir()
 LECTURES_DIR = DATA_DIR / "lectures"
 COURSES_DIR = DATA_DIR / "courses"
+DRAFTS_DIR = DATA_DIR / "drafts"  # recordings still in progress
 DB_PATH = DATA_DIR / "notra.db"
 ENV_PATH = DATA_DIR / ".env"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LECTURES_DIR.mkdir(parents=True, exist_ok=True)
 COURSES_DIR.mkdir(parents=True, exist_ok=True)
+DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # One-time migration from the pre-2.4 layout, where everything lived
 # inside the repo (BASE_DIR/data, BASE_DIR/.env). Only runs when the new
@@ -59,6 +61,19 @@ if _OLD_DATA_DIR.is_dir() and not any(DATA_DIR.iterdir()):
         shutil.move(str(item), str(DATA_DIR / item.name))
 if _OLD_ENV_PATH.is_file() and not ENV_PATH.exists():
     shutil.move(str(_OLD_ENV_PATH), str(ENV_PATH))
+
+
+
+def _make_private(path: Path) -> None:
+    """The file holds API keys: readable by this user only."""
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass  # e.g. a filesystem without permissions
+
+
+if ENV_PATH.exists():
+    _make_private(ENV_PATH)
 
 # Keys we persist in .env, with their defaults.
 DEFAULTS: dict[str, str] = {
@@ -115,6 +130,8 @@ def save_settings(updates: dict[str, str]) -> dict[str, str]:
         lines = ["# Notra settings — this file is git-ignored, keep your key here."]
         for key in DEFAULTS:
             lines.append(f"{key}={current.get(key, '')}")
+        ENV_PATH.touch(mode=0o600)
+        _make_private(ENV_PATH)
         ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return load_settings()
 

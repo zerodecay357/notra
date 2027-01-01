@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,13 +27,79 @@ _SPAN = {
 }
 
 
+class _Deleted(Exception):
+    """The lecture was deleted while its job was running."""
+
+
 def _advance(lecture_id: str, stage: str, fraction: float) -> None:
     lo, hi = _SPAN[stage]
-    db.set_progress(lecture_id, stage, lo + (hi - lo) * max(0.0, min(1.0, fraction)))
+    if not db.set_progress(lecture_id, stage, lo + (hi - lo) * max(0.0, min(1.0, fraction))):
+        raise _Deleted  # stops transcription / the paid AI call right here
 
 
 def submit(lecture_id: str, source_path: Path) -> None:
     _transcribe_executor.submit(_run, lecture_id, source_path)
+
+
+def _recording(lecture_id: str) -> Path | None:
+    return next(iter(sorted((config.LECTURES_DIR / lecture_id).glob("recording.*"))), None)
+
+
+_instance_lock = None  # held for the life of the process
+
+
+def _only_instance() -> bool:
+    """True if no other running Notra is using this data directory."""
+    global _instance_lock
+    if _instance_lock is not None:
+        return True
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        return True
+    handle = (config.DATA_DIR / ".lock").open("w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    _instance_lock = handle
+    return True
+
+
+def recover_stuck_jobs() -> None:
+    """Resume lectures left unfinished by a previous run. The thread pools are
+    in-memory, so a queued/processing row from a dead process has no worker
+    behind it and would otherwise sit stuck forever. Called once at startup.
+
+    Skipped when a second copy of Notra is opened: those jobs are then live in
+    the first one, and running them twice would pay for the notes twice."""
+    if not _only_instance():
+        return
+    for lecture in reversed(db.list_lectures()):  # oldest first
+        if lecture["status"] in ("queued", "processing"):
+            db.update(lecture["id"], status="queued", stage="queued", progress=0.0)
+            resume(lecture["id"])
+
+
+def resume(lecture_id: str) -> None:
+    """Run whatever this lecture still needs, reusing its transcript if it has one."""
+    lecture = db.get(lecture_id) or {}
+    if (lecture.get("transcript") or "").strip():
+        submit_regenerate(lecture_id)
+        return
+    raw = _recording(lecture_id)
+    if raw is not None:
+        submit(lecture_id, raw)
+    else:
+        db.update(
+            lecture_id, status="error", stage="error",
+            error="Processing was interrupted and the original recording is missing.",
+        )
+
+
+def busy() -> bool:
+    return any(l["status"] in ("queued", "processing") for l in db.list_lectures())
 
 
 def submit_regenerate(lecture_id: str) -> None:
@@ -74,13 +141,15 @@ def _record_usage(lecture_id: str, model: str, *usages: dict) -> None:
 
 
 def _render(lecture_id: str, meta: dict, body: str) -> None:
-    """Build the .tex, compile it, and retry once via Claude if it fails."""
-    workdir = config.lecture_dir(lecture_id)
+    """Build the .tex, compile it, and retry once via the AI if it fails.
 
-    document = latex.build_document(meta, body)
-    (workdir / "notes.tex").write_text(document, encoding="utf-8")
+    Works on draft.tex so that a failed regenerate leaves the previous
+    notes.tex / notes.pdf untouched."""
+    workdir = config.LECTURES_DIR / lecture_id
+    draft = workdir / "draft.tex"
 
-    ok, log = latex.compile_pdf(workdir)
+    draft.write_text(latex.build_document(meta, body), encoding="utf-8")
+    ok, log = latex.compile_pdf(workdir, draft.name)
     if not ok:
         _advance(lecture_id, "compiling", 0.3)
         (workdir / "compile_error.log").write_text(log, encoding="utf-8")
@@ -90,14 +159,16 @@ def _render(lecture_id: str, meta: dict, body: str) -> None:
             raise RuntimeError(f"LaTeX failed to compile and could not be repaired: {exc}\n\n{log}")
         _record_usage(lecture_id, notes.active_model(), repair_usage)
 
-        (workdir / "notes.tex").write_text(latex.build_document(meta, fixed), encoding="utf-8")
-        ok, log2 = latex.compile_pdf(workdir)
+        draft.write_text(latex.build_document(meta, fixed), encoding="utf-8")
+        ok, log2 = latex.compile_pdf(workdir, draft.name)
         if not ok:
             raise RuntimeError(
                 "LaTeX still failed to compile after one repair attempt.\n\n" + log2
             )
         body = fixed
 
+    draft.with_suffix(".pdf").replace(workdir / "notes.pdf")
+    draft.replace(workdir / "notes.tex")
     (workdir / "notes_body.tex").write_text(body, encoding="utf-8")
     db.update(lecture_id, has_pdf=1)
 
@@ -107,8 +178,18 @@ def _render(lecture_id: str, meta: dict, body: str) -> None:
         traceback.print_exc()  # filing a copy must never fail the job
 
 
+def _fail(lecture_id: str, exc: Exception) -> None:
+    if db.get(lecture_id) is None:
+        # Deleted mid-job: clear anything the job wrote after the delete.
+        shutil.rmtree(config.LECTURES_DIR / lecture_id, ignore_errors=True)
+        courses.unfile_lecture(lecture_id)
+        return
+    traceback.print_exception(exc)
+    db.update(lecture_id, status="error", stage="error", error=str(exc)[:4000])
+
+
 def _run(lecture_id: str, source_path: Path) -> None:
-    workdir = config.lecture_dir(lecture_id)
+    workdir = config.LECTURES_DIR / lecture_id
     try:
         # 1. Normalise audio -----------------------------------------------
         db.update(lecture_id, status="processing", error="")
@@ -136,6 +217,9 @@ def _run(lecture_id: str, source_path: Path) -> None:
             whisper_model=config.get("WHISPER_MODEL"),
         )
         (workdir / "transcript.txt").write_text(timestamped, encoding="utf-8")
+        # Only Whisper needed the uncompressed copy (about 115 MB an hour);
+        # the original recording stays.
+        wav_path.unlink(missing_ok=True)
 
         if not result["text"].strip():
             raise RuntimeError(
@@ -162,8 +246,7 @@ def _run(lecture_id: str, source_path: Path) -> None:
         db.update(lecture_id, status="ready", stage="done", progress=1.0, error="")
 
     except Exception as exc:
-        traceback.print_exc()
-        db.update(lecture_id, status="error", stage="error", error=str(exc)[:4000])
+        _fail(lecture_id, exc)
 
 
 def _run_notes_only(lecture_id: str) -> None:
@@ -175,7 +258,7 @@ def _run_notes_only(lecture_id: str) -> None:
         if not (meta.get("transcript") or "").strip():
             raise RuntimeError("This lecture has no transcript to work from.")
 
-        db.update(lecture_id, status="processing", error="", has_pdf=0)
+        db.update(lecture_id, status="processing", error="")
 
         segments = meta.get("segments") or []
         timestamped = (
@@ -197,5 +280,4 @@ def _run_notes_only(lecture_id: str) -> None:
         db.update(lecture_id, status="ready", stage="done", progress=1.0, error="")
 
     except Exception as exc:
-        traceback.print_exc()
-        db.update(lecture_id, status="error", stage="error", error=str(exc)[:4000])
+        _fail(lecture_id, exc)

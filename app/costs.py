@@ -29,10 +29,16 @@ from __future__ import annotations
 # Gemini figures are the standard paid-tier rates (the free tier is $0;
 # the estimate still shows what the call *would* cost).
 _PRICE_TIERS: dict[str, tuple[float, float]] = {
-    "claude-opus":   (15.00, 75.00),
-    "claude-sonnet": (3.00, 15.00),
-    "claude-haiku":  (0.80, 4.00),
-    "claude-fable":  (1.00, 5.00),
+    # First matching prefix wins, so specific versions go before the family.
+    "claude-opus-5-5":  (4.00, 20.00),
+    "claude-opus-5-6":  (4.00, 20.00),
+    "claude-opus":      (5.00, 25.00),
+    "claude-sonnet-4":  (3.00, 15.00),
+    "claude-sonnet":    (2.00, 10.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-haiku":     (1.00, 5.00),
+    "claude-fable-5-2": (8.00, 40.00),
+    "claude-fable":     (10.00, 50.00),
     "gemini-2.5-pro":   (1.25, 10.00),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini": (0.30, 2.50),  # fallback for other Gemini models

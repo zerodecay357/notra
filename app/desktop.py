@@ -12,13 +12,16 @@ run.sh (plain browser tab) still works unchanged for development.
 
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import threading
+import time
+from pathlib import Path
 
 import uvicorn
 
-from . import config
+from . import config, pipeline
 
 APP_TITLE = "Notra"
 WINDOW_SIZE = (1280, 860)
@@ -58,24 +61,74 @@ class _ServerThread(threading.Thread):
 
 def main() -> int:
     # Imported lazily: only needed for the desktop build, not run.sh/tests.
-    from PySide6.QtCore import QUrl
+    from PySide6.QtCore import QStandardPaths, QTimer, QUrl
     from PySide6.QtGui import QCloseEvent, QDesktopServices
-    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEnginePermission
+    from PySide6.QtWebEngineCore import (
+        QWebEnginePage,
+        QWebEnginePermission,
+        QWebEngineSettings,
+    )
     from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWidgets import QApplication, QMainWindow
+    from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
 
     port = _free_port()
     server = _ServerThread(port)
     server.start()
+    deadline = time.monotonic() + 15
+    while not server.server.started and server.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.02)  # loading the page before this shows a connection error
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
 
     class Window(QMainWindow):
+        """Asks before closing would interrupt something. Qt does not run the
+        page's own "leave this page?" check when a window is closed."""
+
+        _closing = False
+        _asking = False
+
         def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 (Qt override)
-            server.stop()
-            server.join(timeout=5)
-            event.accept()
+            if self._closing:
+                event.accept()
+                return
+            event.ignore()
+            if self._asking:
+                return
+            self._asking = True
+            answered = []
+
+            def decide(unsaved) -> None:
+                if answered:
+                    return
+                answered.append(True)
+                if self._confirm(unsaved):
+                    self._closing = True
+                    self.close()
+                self._asking = False
+
+            view.page().runJavaScript("window.notraUnsaved ? notraUnsaved() : ''", decide)
+            QTimer.singleShot(2000, lambda: decide(""))  # page not responding
+
+        def _confirm(self, unsaved: str) -> bool:
+            if unsaved == "recording":
+                text = "A recording is in progress. Closing will stop it."
+                note = "What you have so far is saved and can be used next time."
+            elif unsaved == "pending":
+                text = "Your recording has not been turned into notes yet."
+                note = "If you recorded it here, it is saved for next time."
+            elif pipeline.busy():
+                text = "Notes are still being made."
+                note = "If you close now, Notra will continue the next time you open it."
+            else:
+                return True
+            box = QMessageBox(QMessageBox.Icon.Question, APP_TITLE, text, parent=self)
+            box.setInformativeText(note)
+            leave = box.addButton("Close anyway", QMessageBox.ButtonRole.DestructiveRole)
+            stay = box.addButton("Keep open", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(stay)
+            box.exec()
+            return box.clickedButton() is leave
 
     window = Window()
     window.setWindowTitle(APP_TITLE)
@@ -122,6 +175,37 @@ def main() -> int:
     view = QWebEngineView()
     view.setPage(Page(view))
     view.page().permissionRequested.connect(on_permission)
+
+    # The notes tab is an <iframe> pointing at /api/lectures/<id>/pdf, and
+    # Chromium's built-in PDF viewer is a plugin. PdfViewerEnabled is on by
+    # default but is inert while PluginsEnabled — off by default — stays off,
+    # so the iframe renders a dead "Open" placeholder instead of the notes.
+    # A browser tab has plugins on already, which is why run.sh never showed
+    # this and only the packaged app looked broken.
+    settings = view.settings()
+    settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
+    settings.setAttribute(QWebEngineSettings.WebAttribute.PdfViewerEnabled, True)
+
+    # "Download PDF" (and the viewer's own save button) send a download
+    # request, which Qt drops on the floor unless the embedder accepts it —
+    # the button did nothing at all. Ask where to put the file, the way a
+    # browser would, so the save is visible rather than silent.
+    def on_download(download) -> None:
+        downloads = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation
+        )
+        target, _ = QFileDialog.getSaveFileName(
+            window, "Save PDF", f"{downloads}/{download.downloadFileName()}"
+        )
+        if not target:
+            download.cancel()
+            return
+        path = Path(target)
+        download.setDownloadDirectory(str(path.parent))
+        download.setDownloadFileName(path.name)
+        download.accept()
+
+    view.page().profile().downloadRequested.connect(on_download)
     # "System audio" goes through getDisplayMedia, which asks the embedder
     # which screen or window to share. Pick the primary screen so the call
     # resolves instead of hanging the way the mic did.
@@ -132,7 +216,13 @@ def main() -> int:
     window.setCentralWidget(view)
     window.show()
 
-    return app.exec()
+    code = app.exec()
+    server.stop()
+    server.join(timeout=5)
+    # A normal exit would wait, windowless, for the whole transcription queue.
+    # Every stage is safe to interrupt and resumes on the next start.
+    sys.stdout and sys.stdout.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":

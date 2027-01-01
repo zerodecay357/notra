@@ -32,7 +32,7 @@ def to_wav(src: Path, dest: Path) -> Path:
         "-c:a", "pcm_s16le",
         str(dest),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0 or not dest.exists():
         raise MediaError(f"ffmpeg failed to decode the recording: {proc.stderr.strip()[:400]}")
     return dest

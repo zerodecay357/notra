@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import mimetypes
+import re
 import shutil
+import time
+import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Form, HTTPException, UploadFile, File
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -15,6 +20,23 @@ app = FastAPI(title="Notra", docs_url=None, redoc_url=None)
 
 db.init()
 courses.migrate_existing()
+pipeline.recover_stuck_jobs()
+
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    """Notra has no login because only this computer can reach it. Any website
+    open in the browser can too, though, so refuse requests that come from
+    another site or arrive under another site's hostname."""
+    origin = request.headers.get("origin")
+    if request.url.hostname not in _LOCAL_HOSTS or (
+        origin and urlsplit(origin).netloc != request.headers.get("host")
+    ):
+        return JSONResponse(status_code=403, content={"detail": "Blocked: not a local request."})
+    return await call_next(request)
+
 
 app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
 
@@ -116,6 +138,7 @@ async def create_lecture(
     instructor: str = Form(""),
     extra_notes: str = Form(""),
 ) -> dict:
+    course = courses.canonical(course)
     courses.ensure(course)
     lecture_id = db.create_lecture(
         course=course.strip(),
@@ -126,7 +149,9 @@ async def create_lecture(
     )
 
     workdir = config.lecture_dir(lecture_id)
-    suffix = Path(audio.filename or "recording.webm").suffix or ".webm"
+    suffix = Path(audio.filename or "").suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".webm"
     raw_path = workdir / f"recording{suffix}"
 
     with raw_path.open("wb") as fh:
@@ -172,7 +197,7 @@ async def update_lecture(lecture_id: str, payload: dict) -> dict:
 @app.post("/api/lectures/{lecture_id}/regenerate")
 async def regenerate(lecture_id: str, payload: dict | None = None) -> dict:
     lecture = _require(lecture_id)
-    if lecture["status"] == "processing":
+    if lecture["status"] in ("processing", "queued"):
         raise HTTPException(409, "This lecture is still being processed.")
     if payload:
         allowed = {"course", "topic", "lecture_date", "instructor", "extra_notes"}
@@ -180,7 +205,7 @@ async def regenerate(lecture_id: str, payload: dict | None = None) -> dict:
         if updates:
             db.update(lecture_id, **updates)
     db.update(lecture_id, status="queued", stage="queued", progress=0.0, error="")
-    pipeline.submit_regenerate(lecture_id)
+    pipeline.resume(lecture_id)  # transcribes first if that is what failed
     return {"ok": True}
 
 
@@ -189,6 +214,61 @@ def delete_lecture(lecture_id: str) -> dict:
     _require(lecture_id)
     db.delete(lecture_id)
     shutil.rmtree(config.LECTURES_DIR / lecture_id, ignore_errors=True)
+    courses.unfile_lecture(lecture_id)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------ drafts --------
+# A recording is written here every few seconds while it is being made, so a
+# crash or a closed window loses seconds, not the whole lecture.
+
+def _draft(draft_id: str) -> Path:
+    if re.fullmatch(r"[0-9a-f]{12}", draft_id):
+        for path in config.DRAFTS_DIR.glob(f"{draft_id}.*"):
+            return path
+    raise HTTPException(404, "Recording not found.")
+
+
+@app.get("/api/drafts")
+def list_drafts() -> list[dict]:
+    out = []
+    for path in config.DRAFTS_DIR.iterdir():
+        info = path.stat()
+        if info.st_size:
+            out.append({"id": path.stem, "ext": path.suffix[1:], "size": info.st_size,
+                        "updated_at": info.st_mtime, "idle_sec": time.time() - info.st_mtime})
+    return sorted(out, key=lambda d: d["updated_at"])
+
+
+@app.post("/api/drafts")
+async def create_draft(payload: dict) -> dict:
+    ext = payload.get("ext")
+    draft_id = uuid.uuid4().hex[:12]
+    (config.DRAFTS_DIR / f"{draft_id}.{ext if ext in ('webm', 'ogg', 'm4a') else 'webm'}").touch()
+    return {"id": draft_id}
+
+
+@app.put("/api/drafts/{draft_id}")
+async def append_draft(draft_id: str, offset: int, request: Request) -> dict:
+    path = _draft(draft_id)
+    data = await request.body()
+    # Writing at an explicit offset makes a retried chunk harmless.
+    if not 0 <= offset <= path.stat().st_size:
+        raise HTTPException(409, "Recording chunk out of order.")
+    with path.open("r+b") as fh:
+        fh.seek(offset)
+        fh.write(data)
+    return {"size": offset + len(data)}
+
+
+@app.get("/api/drafts/{draft_id}")
+def get_draft(draft_id: str):
+    return FileResponse(_draft(draft_id), media_type="application/octet-stream")
+
+
+@app.delete("/api/drafts/{draft_id}")
+def delete_draft(draft_id: str) -> dict:
+    _draft(draft_id).unlink(missing_ok=True)
     return {"ok": True}
 
 
@@ -237,7 +317,10 @@ def get_audio(lecture_id: str):
     _require(lecture_id)
     folder = config.LECTURES_DIR / lecture_id
     for candidate in sorted(folder.glob("recording.*")):
-        return FileResponse(candidate)
+        kind = mimetypes.guess_type(candidate.name)[0] or ""
+        if not kind.startswith(("audio/", "video/")):
+            kind = "application/octet-stream"  # never let an upload run as a page
+        return FileResponse(candidate, media_type=kind)
     wav = folder / "audio.wav"
     if wav.exists():
         return FileResponse(wav, media_type="audio/wav")

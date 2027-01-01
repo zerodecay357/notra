@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import wave
 from pathlib import Path
 from typing import Callable
 
@@ -44,6 +45,18 @@ def _load_model(size: str, compute_type: str, cpu_threads: int):
         return _model
 
 
+def _load_wav(path: Path):
+    """Samples of the 16 kHz mono WAV media.to_wav() made, as Whisper wants them.
+
+    Passing a path instead makes faster-whisper decode it through PyAV, whose
+    newer releases it is incompatible with (open() rejects metadata_errors)."""
+    import numpy as np
+
+    with wave.open(str(path), "rb") as wav:
+        pcm = wav.readframes(wav.getnframes())
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe(
     wav_path: Path,
     duration: float,
@@ -59,7 +72,7 @@ def transcribe(
     model = _load_model(size, compute_type, cpu_threads)
 
     segment_iter, info = model.transcribe(
-        str(wav_path),
+        _load_wav(wav_path),
         language=language,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 700},

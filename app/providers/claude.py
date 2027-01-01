@@ -11,7 +11,8 @@ import anthropic
 
 from .. import config
 
-MAX_TOKENS = 32000
+# Thinking counts towards this too, so a long lecture needs the headroom.
+MAX_TOKENS = 64000
 
 # Transient failures worth a retry: rate limits, connection hiccups, and the
 # provider's own 5xx — never retry a 400 (bad request) or auth error, those
@@ -129,6 +130,12 @@ def stream(system: str, user_text: str, model: str,
         raise RuntimeError(
             "Claude declined to generate notes for this recording. "
             "Check that the audio is a lecture and try again."
+        )
+
+    if final.stop_reason == "max_tokens":
+        raise RuntimeError(
+            "The notes were cut off because they hit the model's length limit. "
+            "Set Notes style to Concise (or lower Effort) in Settings and try again."
         )
 
     body = "".join(chunks).strip()

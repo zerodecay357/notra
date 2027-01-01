@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import unicodedata
 from pathlib import Path
 
 from . import binaries
@@ -135,7 +136,7 @@ def _tex_escape(text: str) -> str:
         "~": r"\textasciitilde{}",
         "^": r"\textasciicircum{}",
     }
-    return "".join(replacements.get(ch, ch) for ch in text)
+    return _encode_unicode("".join(replacements.get(ch, ch) for ch in text))
 
 
 # Characters Claude may emit that pdflatex's default encoding cannot render.
@@ -179,6 +180,46 @@ _GREEK = {
 for _ch, _name in _GREEK.items():
     _UNICODE_MAP[_ch] = f"$\\{_name}$"
 
+# The same symbol can appear in prose or already inside $...$. A bare "$" in
+# the replacement would close the surrounding math, so use \ensuremath.
+for _ch, _tex in _UNICODE_MAP.items():
+    if len(_tex) > 2 and _tex.startswith("$") and _tex.endswith("$"):
+        _UNICODE_MAP[_ch] = r"\ensuremath{%s}" % _tex[1:-1]
+
+# Letters and signs whose Latin-1 code means something else in the T1 fonts
+# (ß would print as SS), plus letters that do not split into base + accent.
+_UNICODE_MAP.update({
+    "ß": r"{\ss}", "§": r"{\S}", "¶": r"{\P}", "¿": r"{\textquestiondown}",
+    "¡": r"{\textexclamdown}", "«": r"{\guillemotleft}", "»": r"{\guillemotright}",
+    "ÿ": r"\"{y}", "ª": r"\textsuperscript{a}", "º": r"\textsuperscript{o}",
+    "ł": r"{\l}", "Ł": r"{\L}", "đ": r"{\dj}", "Đ": r"{\DJ}", "ı": r"{\i}",
+    "œ": r"{\oe}", "Œ": r"{\OE}", "µ": r"\ensuremath{\mu}", "¢": r"{\textcent}",
+    "\u00ad": "",
+})
+
+_ACCENTS = {
+    "\u0300": "`", "\u0301": "'", "\u0302": "^", "\u0303": "~", "\u0304": "=",
+    "\u0306": "u", "\u0307": ".", "\u0308": '"', "\u030a": "r", "\u030b": "H",
+    "\u030c": "v", "\u0323": "d", "\u0327": "c", "\u0328": "k",
+}
+
+
+def _encode_unicode(text: str) -> str:
+    """Rewrite characters the document's fonts lack; drop what has no equivalent."""
+    out: list[str] = []
+    for ch in unicodedata.normalize("NFC", text):
+        if ch in _UNICODE_MAP:
+            out.append(_UNICODE_MAP[ch])
+        elif ord(ch) < 0x80 or 0xC0 <= ord(ch) <= 0xFF:
+            out.append(ch)
+        else:
+            base, *marks = unicodedata.normalize("NFD", ch)
+            if base.isascii() and marks and all(m in _ACCENTS for m in marks):
+                for mark in marks:
+                    base = "\\%s{%s}" % (_ACCENTS[mark], base)
+                out.append(base)
+    return "".join(out)
+
 
 def sanitize_body(body: str) -> str:
     """Strip fences/preamble leakage and replace unsupported Unicode."""
@@ -195,13 +236,7 @@ def sanitize_body(body: str) -> str:
     if r"\end{document}" in text:
         text = text.split(r"\end{document}", 1)[0]
 
-    for bad, good in _UNICODE_MAP.items():
-        text = text.replace(bad, good)
-
-    # Anything still outside Latin-1 would crash pdflatex — drop it.
-    text = "".join(ch for ch in text if ord(ch) < 0x100 or ch in "\n\t")
-
-    return text.strip()
+    return _encode_unicode(text).strip()
 
 
 def build_document(meta: dict, body: str) -> str:
@@ -282,6 +317,7 @@ def compile_pdf(workdir: Path, tex_name: str = "notes.tex") -> tuple[bool, str]:
             cwd=workdir,
             capture_output=True,
             text=True,
+            errors="replace",  # engines echo raw font bytes
             timeout=600,
         )
         log = (proc.stderr or "") + "\n" + (proc.stdout or "")
@@ -294,6 +330,7 @@ def compile_pdf(workdir: Path, tex_name: str = "notes.tex") -> tuple[bool, str]:
                 cwd=workdir,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=180,
             )
             log = proc.stdout or ""

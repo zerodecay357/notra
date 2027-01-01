@@ -92,6 +92,8 @@ single most important phrase in a passage. Standard LaTeX is fine: \textbf,
   a formula, result, number, or claim attributed to the lecturer. If the audio
   was clearly unintelligible for a stretch, say so with \textit{[audio unclear]}
   rather than filling the gap.
+- Write the notes in English even if the lecture was in another language; the
+  document's fonts cannot show other scripts.
 - Be complete. These notes replace attending the lecture."""
 
 

@@ -13,7 +13,7 @@ from typing import Callable
 
 from .. import config
 
-MAX_TOKENS = 32000
+MAX_TOKENS = 64000
 _MAX_ATTEMPTS = 3
 _RETRYABLE_CODES = {429, 500, 502, 503, 504}
 
@@ -73,6 +73,7 @@ def stream(system: str, user_text: str, model: str,
         chunks: list[str] = []
         received = 0
         usage = None
+        cut_off = False
         try:
             for chunk in client.models.generate_content_stream(
                 model=model, contents=user_text, config=gen_config,
@@ -83,6 +84,10 @@ def stream(system: str, user_text: str, model: str,
                     received += len(text)
                     if on_progress:
                         on_progress(min(0.97, received / 22000))
+                for cand in getattr(chunk, "candidates", None) or []:
+                    reason = getattr(cand, "finish_reason", None)
+                    if getattr(reason, "name", reason) == "MAX_TOKENS":
+                        cut_off = True
                 if getattr(chunk, "usage_metadata", None):
                     usage = chunk.usage_metadata  # cumulative; keep the last
             break
@@ -102,6 +107,12 @@ def stream(system: str, user_text: str, model: str,
                 time.sleep(2 ** attempt)
                 continue
             raise RuntimeError(f"Could not reach the Gemini API: {exc}") from exc
+
+    if cut_off:
+        raise RuntimeError(
+            "The notes were cut off because they hit the model's length limit. "
+            "Set Notes style to Concise in Settings and try again."
+        )
 
     body = "".join(chunks).strip()
     if not body:
